@@ -39,7 +39,9 @@ envs/
 
 - **Pull request:** `fmt`, `validate` and `tflint` run for every PR. For branches in this repo, a
   read-only principal also runs `terraform plan` and posts it as a PR comment. Fork PRs never get
-  cloud credentials.
+  cloud credentials. Dependabot PRs don't either (GitHub withholds secrets and OIDC from its runs),
+  so their plan job is skipped. Plan one with
+  `gh workflow run terraform-plan.yml -f pr=<number>`, which posts the same comment.
 - **Merge to `main`:** `terraform apply` runs behind the `production` environment's required
   reviewer. Applies never run concurrently.
 - State is in Azure Storage (`tfstate` container), authenticated with Entra ID. Azure trusts
