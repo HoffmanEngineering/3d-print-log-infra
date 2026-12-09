@@ -3,6 +3,16 @@ name: Terraform plan
 on:
   pull_request:
     branches: [main]
+  # Plans a PR on demand. Dependabot's own pull_request runs get neither this repository's secrets
+  # nor its OIDC trust, so their plan job is skipped; this is how a provider bump still gets a real
+  # plan before it merges (and merging runs terraform apply). Only people with write access can
+  # dispatch, and it refuses a PR from a fork.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Number of the PR to plan (same-repository PRs only)"
+        required: true
+        type: number
 
 permissions:
   contents: read
@@ -10,6 +20,8 @@ permissions:
 env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
+  # The PR's head when dispatched; empty (the PR merge ref, checkout's default) on pull_request.
+  PR_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pr) || '' }}
 
 jobs:
   # No cloud access: runs for every PR, including forks.
@@ -18,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
 
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
@@ -43,11 +57,16 @@ jobs:
 
   # Read-only principals: Storage Blob Data Reader on state (hence -lock=false) and the read-only AWS
   # plan user. Fork PRs are skipped: they get neither an OIDC token for this repository's trust nor
-  # its secrets.
+  # its secrets. Dependabot's pull_request runs are skipped for the same reason (they always failed
+  # at "Credentials could not be loaded"); dispatch this workflow with the PR number to plan one.
   plan:
     name: plan (prod)
     needs: static
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,7 +82,22 @@ jobs:
       TF_VAR_aws_region: ${{ vars.AWS_REGION }}
       TF_VAR_ses_event_webhook_url: ${{ vars.SES_EVENT_WEBHOOK_URL }}
     steps:
+      - name: Refuse a fork PR (dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          head=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRepository,headRepositoryOwner \
+            --jq '.headRepositoryOwner.login + "/" + .headRepository.name')
+          if [ "$head" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::PR #$PR comes from $head, not $GITHUB_REPOSITORY. Fork PRs are never planned with credentials."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
 
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
@@ -121,7 +155,9 @@ jobs:
             const status = code === '0' ? 'No changes' : code === '2' ? 'Changes' : 'Failed';
             const body = `${marker}\n### Terraform plan (prod): ${status}\n\n<details><summary>Show plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>`;
             const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
+            const issue_number = context.eventName === 'workflow_dispatch'
+              ? Number('${{ inputs.pr }}')
+              : context.issue.number;
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
             const existing = comments.find(c => c.body && c.body.includes(marker));
             if (existing) {
